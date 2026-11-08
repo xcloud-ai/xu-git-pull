@@ -260,6 +260,8 @@ const I18N = {
 // ================================================================
 const createGitHttp = (plugin) => ({
   async request({ url, method, headers, body }) {
+    // 取消/卸载后立刻中止在网络层的克隆请求，避免 isogit 继续下载到超时
+    if (plugin._cancelAll) throw Object.assign(new Error('aborted'), { code: 'aborted' });
     const h = Object.assign({}, headers || {});
     const token = plugin.token();
     if (token && /^https:\/\/(github\.com|gitcode\.com|gitee\.com)\//.test(url)) {
@@ -327,6 +329,13 @@ class GitPullPlugin extends Plugin {
 
   onunload() {
     // register* 系资源自动清理；状态栏元素随插件卸载自动移除
+    // 但进行中的下载/克隆不受事件生命周期管理：必须显式取消，否则卸载后仍会继续写盘
+    this._cancelAll = true;
+    if (this._activeAbort) {
+      try { this._activeAbort(); } catch (e) { /* 忽略 */ }
+      this._activeAbort = null;
+    }
+    void this.releaseWakeLock();
   }
 
   t(key, vars) {
