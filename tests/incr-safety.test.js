@@ -303,6 +303,20 @@ async function main() {
     ok('gone.md 已移走', !(await adapter.exists(localOf(c, 'gone.md'))));
   }
 
+  // ---------- T13 卸载/取消时中止删除 ----------
+  console.log('\n[T13] _cancelAll 置位后不移动任何文件');
+  {
+    const { plugin, adapter } = newCase();
+    const c = cfg(plugin);
+    await seed(plugin, adapter, c, { 'a.md': { content: 'A' }, 'c.md': { content: 'C' } });
+    plugin._cancelAll = true;
+    const rec = await plugin.reconcileRemote(c, c.ref, ['a.md']);
+    eq('未移走', rec.moved.length, 0);
+    eq('归入 aborted', rec.aborted, ['c.md']);
+    ok('本地 c.md 保留', await adapter.exists(localOf(c, 'c.md')));
+    eq('底账条目保留待重试', Object.keys(rec.manifest.files).sort(), ['a.md', 'c.md']);
+  }
+
   console.log('\n==== 结果：' + pass + ' passed, ' + fail + ' failed ====');
   if (fail > 0) {
     console.log('失败项：');

@@ -634,6 +634,8 @@ class GitPullPlugin extends Plugin {
 
   markIgnored(manifest, path, reason) {
     manifest.ignored = manifest.ignored || {};
+    const prev = manifest.ignored[path];
+    if (prev && prev.reason === reason) return; // 原因未变不刷新时间戳，避免底账无意义重写
     manifest.ignored[path] = { reason, at: Date.now() };
   }
 
@@ -702,15 +704,18 @@ class GitPullPlugin extends Plugin {
   /** 执行删除计划：先写可核对清单 → 逐个移入回收目录（绝不直接删）→ 失败保留底账待重试 */
   async applyDeletionPlan({ plan, manifest, prefix, cfg, stamp }) {
     const adapter = this.app.vault.adapter;
-    const out = { moved: [], absent: [], failed: [], listKey: null };
+    const out = { moved: [], absent: [], failed: [], aborted: [], listKey: null };
     for (const d of plan.dropped) {
       delete manifest.files[d.path];
-      manifest.ignored = manifest.ignored || {};
-      manifest.ignored[d.path] = { reason: d.reason, at: Date.now() };
+      this.markIgnored(manifest, d.path, d.reason);
     }
     if (plan.delete.length === 0) return out;
 
-    const root = '.xu-git-pull/trash/' + stamp;
+    // 同一秒内可能连续触发：回收目录不覆盖已有清单，改用 -2/-3 后缀
+    let root = '.xu-git-pull/trash/' + stamp;
+    for (let n = 2; n < 50 && (await adapter.exists(normalizePath(root + '/deleted.md'))); n++) {
+      root = '.xu-git-pull/trash/' + stamp + '-' + n;
+    }
     const listKey = normalizePath(root + '/deleted.md');
     const rows = plan.delete.map((p) => ['`' + p + '`', '待移入回收目录', '—']);
     const render = (r) => [
@@ -738,6 +743,11 @@ class GitPullPlugin extends Plugin {
     }
 
     for (let i = 0; i < plan.delete.length; i++) {
+      if (this._cancelAll) {
+        // 取消/卸载：剩余路径不做任何移动，底账条目保留，下次重试
+        for (let j = i; j < plan.delete.length; j++) out.aborted.push(plan.delete[j]);
+        break;
+      }
       const p = plan.delete[i];
       const key = prefix ? p.slice(prefix.length) : p;
       const src = normalizePath((cfg.localPath ? cfg.localPath + '/' : '') + key);
