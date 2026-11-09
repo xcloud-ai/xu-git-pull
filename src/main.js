@@ -6,7 +6,7 @@
 'use strict';
 
 const obsidianApi = require('obsidian');
-const { Plugin, Notice, Setting, PluginSettingTab, AbstractInputSuggest, requestUrl, normalizePath, Platform } = obsidianApi;
+const { Plugin, Notice, Setting, PluginSettingTab, Modal, AbstractInputSuggest, requestUrl, normalizePath, Platform } = obsidianApi;
 
 // isomorphic-git bundle（v1.44.2 + LightningFS）：源码形态静态 require（Node e2e 可 mock），
 // 发版经 build.sh 内联进 main.js——移动端 Capacitor 对 require 相对路径不可靠，内联是唯一可靠形态
@@ -125,6 +125,29 @@ function matchAny(pathRel, matchers) {
   return false;
 }
 
+/** 32 位 FNV-1a：给底账文件名加短指纹，防止 slug 截断后不同目标落到同一文件 */
+function shortHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+/** 路径片段 → 安全文件名片段（保留可读性，非法字符归一为 -） */
+function slugify(s) {
+  const v = String(s == null ? '' : s).replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return v || 'root';
+}
+
+/** 回收目录/清单用的时间戳（本地时间，秒级） */
+function formatStamp(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate())
+    + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
 // ================================================================
 //  i18n（zh 主语言）
 // ================================================================
@@ -188,6 +211,15 @@ const I18N = {
     incr_done: '增量同步完成：更新 {n} 个、清理远程已删除 {d} 个（{m} 个无变更跳过），耗时 {s}s',
     incr_truncated: '远程文件清单不完整（超过 2 万条），已中止以防误删，请缩小子目录范围',
     incr_skipped: '已跳过 {n} 个超大文件（>20MB）：{list}',
+    incr_deleted: '增量同步：远程已删除 {n} 个文件，已移入回收目录（清单：{list}）',
+    incr_ignored: '增量同步：{n} 个文件因排除规则/目标范围变化被忽略，本地文件已保留',
+    incr_del_failed: '增量同步：{n} 个文件移入回收目录失败，已原样保留待下次重试',
+    incr_del_skipped: '增量同步：{n} 个远程已删除文件按你的选择跳过清理',
+    del_title: '远程已删除文件，确认清理？',
+    del_desc: '以下 {n} 个文件在远端清单中已不存在，且排除规则无法解释其消失。文件不会被永久删除，将移入 .xu-git-pull/trash/{stamp}/，可随时复制回来。',
+    del_skip: '本轮跳过',
+    del_confirm: '移入回收目录',
+    del_more: '…以及另外 {n} 个',
     ref_default: '默认分支',
     statusbar_cancel_hint: '点击取消拉取',
   },
@@ -250,6 +282,15 @@ const I18N = {
     incr_done: 'Incremental done: {n} updated, {d} remote-deleted cleaned ({m} unchanged skipped), {s}s',
     incr_truncated: 'Remote file list incomplete (>20k entries), aborted to prevent mis-deletion; narrow the subfolder',
     incr_skipped: 'Skipped {n} oversized files (>20MB): {list}',
+    incr_deleted: 'Incremental: {n} remote-deleted files moved to the trash folder (list: {list})',
+    incr_ignored: 'Incremental: {n} files ignored by exclude rules / scope change; local files kept',
+    incr_del_failed: 'Incremental: {n} files could not be moved to trash; kept untouched for the next run',
+    incr_del_skipped: 'Incremental: {n} remote-deleted files skipped by your choice',
+    del_title: 'Remote-deleted files: confirm cleanup?',
+    del_desc: '{n} files are no longer in the remote file list and no exclude rule explains it. Nothing is deleted permanently — they are moved to .xu-git-pull/trash/{stamp}/ and can be copied back at any time.',
+    del_skip: 'Skip this run',
+    del_confirm: 'Move to trash',
+    del_more: '…and {n} more',
     ref_default: 'default branch',
     statusbar_cancel_hint: 'Click to cancel',
   },
@@ -392,6 +433,7 @@ class GitPullPlugin extends Plugin {
       ref: trimSlashes(pf.ref),
       remotePath: trimSlashes(pf.remotePath),
       localPath: trimSlashes(pf.localPath),
+      includeObsidian: !!this.settings.includeObsidian,
       matchers,
     };
   }
@@ -497,10 +539,248 @@ class GitPullPlugin extends Plugin {
     }
   }
 
-  /** 增量底账路径：平台-仓库-子目录 slug（切范围互不干扰） */
-  manifestKey(owner, repo) {
-    const rpSlug = (trimSlashes(this.settings.profiles[this.settings.platform].remotePath).replace(/[^a-zA-Z0-9._-]+/g, '-') || 'root');
-    return normalizePath('.xu-git-pull/' + (this.settings.platform || 'github') + '-' + owner + '-' + repo + '-' + rpSlug + '.json');
+  /** 目标指纹：底账必须能区分「拉的是哪一份东西」，任一维度变化都视为换目标 */
+  targetFingerprint(cfg) {
+    return {
+      platform: cfg.platform || this.settings.platform || 'github',
+      owner: cfg.owner || '',
+      repo: cfg.repo || '',
+      ref: cfg.ref || 'HEAD',
+      remotePath: cfg.remotePath || '',
+      localPath: cfg.localPath || '',
+    };
+  }
+
+  /** 增量底账路径：平台-仓库-分支-子目录-本地目录 + 短指纹（换目标 = 新账，互不干扰） */
+  manifestKey(cfg) {
+    const t = this.targetFingerprint(cfg);
+    const sig = [t.platform, t.owner, t.repo, t.ref, t.remotePath, t.localPath].join('|');
+    return normalizePath('.xu-git-pull/'
+      + slugify(t.platform) + '-' + slugify(t.owner) + '-' + slugify(t.repo) + '-'
+      + slugify(t.ref) + '-' + slugify(t.remotePath) + '-' + slugify(t.localPath)
+      + '-' + shortHash(sig) + '.json');
+  }
+
+  /** v1 旧底账（无分支/本地目录维度）：只用于一次性安全迁移，绝不参与删除判定 */
+  legacyManifestKey(cfg) {
+    const t = this.targetFingerprint(cfg);
+    return normalizePath('.xu-git-pull/' + slugify(t.platform) + '-' + t.owner + '-' + t.repo + '-' + slugify(t.remotePath) + '.json');
+  }
+
+  /**
+   * 读底账并判定本轮能否删除：
+   * - 同目标 v2 账 → 正常复用，允许按规则删除；
+   * - 目标不同（理论上换键就不会命中，这里是指纹碰撞兜底）→ 本轮禁删；
+   * - 只有 v1 旧账 → 借用 sha 跳过重复下载，但本轮禁删（旧账没有分支/本地目录维度，无法证明同目标）。
+   */
+  async loadManifest(cfg, refName) {
+    const target = this.targetFingerprint(cfg);
+    let manifest = this.emptyManifest(cfg);
+    let blockReason = null;
+    try {
+      const prev = JSON.parse(await this.app.vault.adapter.read(this.manifestKey(cfg)));
+      if (prev && prev.version === 2 && prev.files && typeof prev.files === 'object') {
+        if (this.sameTarget(prev.target, target)) {
+          manifest = {
+            version: 2,
+            ref: refName,
+            target,
+            files: prev.files,
+            ignored: (prev.ignored && typeof prev.ignored === 'object') ? prev.ignored : {},
+          };
+        } else {
+          blockReason = 'target-changed';
+        }
+      }
+    } catch (e) {
+      try {
+        const legacy = JSON.parse(await this.app.vault.adapter.read(this.legacyManifestKey(cfg)));
+        if (legacy && legacy.ref === refName && legacy.files && typeof legacy.files === 'object') {
+          manifest = { version: 2, ref: refName, target, files: legacy.files, ignored: {} };
+          blockReason = 'legacy-unverified';
+        }
+      } catch (e2) { /* 无旧账 → 全量建账 */ }
+    }
+    return { manifest, blockReason };
+  }
+
+  /**
+   * 远程删除对账（不碰网络，可离线夹具测试）：读账 → 归类 → 用户确认 → 移入回收目录 → 落账。
+   * 只有 classifyMissing 返回 null 的路径才进入 delete；其余一律 dropped（只摘账，不碰本地）。
+   */
+  async reconcileRemote(cfg, refName, remotePaths) {
+    const mKey = this.manifestKey(cfg);
+    const { manifest, blockReason } = await this.loadManifest(cfg, refName);
+    const prefix = cfg.remotePath ? cfg.remotePath.replace(/\/+$/, '') + '/' : '';
+    const plan = this.planDeletions({ manifest, remotePaths, prefix, cfg, blockReason });
+    const stamp = formatStamp(new Date());
+    const result = { moved: [], absent: [], failed: [], listKey: null, userSkipped: 0, plan, manifest, blockReason };
+    if (plan.delete.length > 0) {
+      const ok = await this.confirmDeletions(plan.delete.slice(), stamp);
+      if (!ok) {
+        // 用户拒绝（或弹窗不可用）：整批转「跳过并记录」，本地文件一律保留
+        result.userSkipped = plan.delete.length;
+        plan.dropped = plan.dropped.concat(plan.delete.map((p) => ({ path: p, reason: 'user-skipped' })));
+        plan.delete = [];
+      }
+    }
+    if (plan.delete.length > 0 || plan.dropped.length > 0) {
+      const applied = await this.applyDeletionPlan({ plan, manifest, prefix, cfg, stamp });
+      Object.assign(result, applied);
+      await this.saveManifestSafe(mKey, manifest);
+    }
+    return result;
+  }
+
+  markIgnored(manifest, path, reason) {
+    manifest.ignored = manifest.ignored || {};
+    manifest.ignored[path] = { reason, at: Date.now() };
+  }
+
+  /** v2 底账骨架：files（已同步）与 ignored（被本地规则忽略）是两种状态，不可混用 */
+  emptyManifest(cfg) {
+    return { version: 2, ref: this.targetFingerprint(cfg).ref, target: this.targetFingerprint(cfg), files: {}, ignored: {} };
+  }
+
+  sameTarget(a, b) {
+    if (!a || !b) return false;
+    return a.platform === b.platform && a.owner === b.owner && a.repo === b.repo
+      && a.ref === b.ref && a.remotePath === b.remotePath && a.localPath === b.localPath;
+  }
+
+  /** 缺失归因：返回 null 才算「远端确认删除」；返回字符串表示本地规则已解释，禁止删本地文件 */
+  classifyMissing(p, prefix, cfg, manifest) {
+    if (!p || p.split('/').includes('..')) return 'out-of-scope';
+    if (prefix && !p.startsWith(prefix)) return 'out-of-scope';
+    const key = prefix ? p.slice(prefix.length) : p;
+    if (!key) return 'out-of-scope';
+    if (key === '.obsidian' || key.startsWith('.obsidian/')) {
+      if (cfg.includeObsidian === false) return 'obsidian-off';
+    }
+    if (matchAny(key, cfg.matchers)) return 'excluded';
+    const meta = manifest.ignored && manifest.ignored[p];
+    if (meta && meta.reason === 'big') return 'big';
+    return null;
+  }
+
+  /** 删除计划（纯函数，便于本地夹具断言）：delete=可删，dropped=只从底账摘除并记录原因 */
+  planDeletions({ manifest, remotePaths, prefix, cfg, blockReason }) {
+    const have = new Set(remotePaths);
+    const plan = { delete: [], dropped: [] };
+    for (const p of Object.keys(manifest.files || {})) {
+      if (have.has(p)) continue;
+      const reason = this.classifyMissing(p, prefix, cfg, manifest);
+      if (reason) { plan.dropped.push({ path: p, reason }); continue; }
+      if (blockReason) { plan.dropped.push({ path: p, reason: blockReason }); continue; }
+      plan.delete.push(p);
+    }
+    return plan;
+  }
+
+  /** 删除前必须用户确认（SKILL 数据安全：删/移文件一律弹窗）；弹窗不可用或关闭 = 不删 */
+  confirmDeletions(paths, stamp) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      try {
+        const modal = new DeletionReviewModal(this.app, {
+          title: this.t('del_title'),
+          desc: this.t('del_desc', { n: paths.length, stamp }),
+          more: (n) => this.t('del_more', { n }),
+          skip: this.t('del_skip'),
+          confirm: this.t('del_confirm'),
+          paths,
+          onResolve: (v) => { done(v); try { modal.close(); } catch (e) { /* 已关闭 */ } },
+        });
+        modal.open();
+      } catch (e) {
+        done(false);
+      }
+    });
+  }
+
+  /** 执行删除计划：先写可核对清单 → 逐个移入回收目录（绝不直接删）→ 失败保留底账待重试 */
+  async applyDeletionPlan({ plan, manifest, prefix, cfg, stamp }) {
+    const adapter = this.app.vault.adapter;
+    const out = { moved: [], absent: [], failed: [], listKey: null };
+    for (const d of plan.dropped) {
+      delete manifest.files[d.path];
+      manifest.ignored = manifest.ignored || {};
+      manifest.ignored[d.path] = { reason: d.reason, at: Date.now() };
+    }
+    if (plan.delete.length === 0) return out;
+
+    const root = '.xu-git-pull/trash/' + stamp;
+    const listKey = normalizePath(root + '/deleted.md');
+    const rows = plan.delete.map((p) => ['`' + p + '`', '待移入回收目录', '—']);
+    const render = (r) => [
+      '# 增量同步删除清单 ' + stamp,
+      '',
+      '- 目标：' + (cfg.platform || '') + ' ' + (cfg.owner || '') + '/' + (cfg.repo || '') + ' @' + (cfg.ref || 'HEAD'),
+      '- 远程子目录：' + (cfg.remotePath || '/'),
+      '- 本地目录：' + (cfg.localPath || '/'),
+      '- 判定口径：远端清单里已无该路径，且排除规则、范围规则、超大文件规则均无法解释',
+      '- 处理方式：文件未被永久删除，按相对路径移入本目录，可原样复制还原',
+      '',
+      '| 远端路径 | 状态 | 回收位置 |',
+      '| --- | --- | --- |',
+      ...r,
+      '',
+    ].join('\n');
+    // 清单必须先落盘成功：写不出来就不删，宁可漏删也不留无记录的删除
+    try {
+      await this.ensureDirFor(listKey);
+      await adapter.write(listKey, render(rows));
+      out.listKey = listKey;
+    } catch (e) {
+      for (const p of plan.delete) out.failed.push({ path: p, error: 'deletion list unavailable: ' + ((e && e.message) || e) });
+      return out;
+    }
+
+    for (let i = 0; i < plan.delete.length; i++) {
+      const p = plan.delete[i];
+      const key = prefix ? p.slice(prefix.length) : p;
+      const src = normalizePath((cfg.localPath ? cfg.localPath + '/' : '') + key);
+      try {
+        if (!(await adapter.exists(src))) {
+          delete manifest.files[p];
+          if (manifest.ignored) delete manifest.ignored[p];
+          out.absent.push(p);
+          rows[i] = ['`' + p + '`', '本地已不存在（仅摘账）', '—'];
+          continue;
+        }
+        const dot = key.lastIndexOf('.');
+        const ext = dot > 0 ? key.slice(dot) : '';
+        const stem = ext ? key.slice(0, dot) : key;
+        let dest = '';
+        for (let n = 0; n < 50; n++) {
+          dest = normalizePath(root + '/' + stem + (n === 0 ? '' : '-' + n) + ext);
+          if (!(await adapter.exists(dest))) break;
+        }
+        await this.ensureDirFor(dest);
+        // 优先 rename（移动端不把整文件读进内存）；失败再退回「读→写→校验→删源」
+        let moved = false;
+        if (typeof adapter.rename === 'function') {
+          try { await adapter.rename(src, dest); moved = await adapter.exists(dest); } catch (e) { moved = false; }
+        }
+        if (!moved) {
+          const buf = await adapter.readBinary(src);
+          await adapter.writeBinary(dest, buf);
+          if (!(await adapter.exists(dest))) throw new Error('quarantine verify failed');
+          await adapter.remove(src);
+        }
+        delete manifest.files[p];
+        if (manifest.ignored) delete manifest.ignored[p];
+        out.moved.push({ path: p, trash: dest });
+        rows[i] = ['`' + p + '`', '已移入回收目录', '`' + dest + '`'];
+      } catch (e) {
+        // 保留 files 条目：下次同步重试，本地文件保持原样
+        out.failed.push({ path: p, error: String((e && e.message) || e) });
+        rows[i] = ['`' + p + '`', '移入失败，已保留待重试', '—'];
+      }
+    }
+    try { await adapter.write(listKey, render(rows)); } catch (e) { /* 首次清单已在，结果列失败不致命 */ }
+    return out;
   }
 
   async saveManifestSafe(key, obj) {
@@ -669,8 +949,9 @@ class GitPullPlugin extends Plugin {
         if (this._statusEl) this._statusEl.setText('⬇ ' + this.t('write_progress', { i: written, n: targets.length }));
       }
       try {
-        await this.ensureDirFor(this.manifestKey(cfg.owner, cfg.repo));
-        await this.app.vault.adapter.write(this.manifestKey(cfg.owner, cfg.repo), JSON.stringify({ ref: cfg.ref || 'HEAD', files: manifestMap }));
+        const mKey = this.manifestKey(cfg);
+        await this.ensureDirFor(mKey);
+        await this.app.vault.adapter.write(mKey, JSON.stringify({ ...this.emptyManifest(cfg), files: manifestMap }));
       } catch (e) { /* 底账失败只影响下次增量效率 */ }
       const cS = Math.max(1, Math.round((t2 - t1) / 1000));
       const wS = Math.max(1, Math.round((Date.now() - t2) / 1000));
@@ -717,30 +998,18 @@ class GitPullPlugin extends Plugin {
       targets.push({ key, path: p, sha: it.sha, size: Number(it.size) || 0 });
     }
 
-    const mKey = this.manifestKey(owner, repo);
-    let manifest = { ref: refName, files: {} };
-    try {
-      const prev = JSON.parse(await this.app.vault.adapter.read(mKey));
-      if (prev && prev.ref === refName && prev.files && typeof prev.files === 'object') manifest = prev;
-    } catch (e) { /* 无清单 → 全量建账 */ }
-
-    // 远程删除同步：manifest 有而远程清单无 → 删本地（必须在 changed==0 提前返回之前）
-    const have = new Set(targets.map((t) => t.path));
-    const goneKeys = Object.keys(manifest.files).filter((p) => !have.has(p));
-    let deleted = 0;
-    if (goneKeys.length > 0) {
-      const lp = cfg.localPath || '';
-      for (const gp of goneKeys) {
-        const key = prefix ? (gp.startsWith(prefix) ? gp.slice(prefix.length) : null) : gp;
-        delete manifest.files[gp];
-        if (key === null || key === '') continue;
-        try {
-          const fp = normalizePath(lp + '/' + key);
-          if (await this.app.vault.adapter.exists(fp)) { await this.app.vault.adapter.remove(fp); deleted++; }
-        } catch (e) { /* 单文件删除失败不阻塞同步 */ }
-      }
-      if (deleted > 0) await this.saveManifestSafe(mKey, manifest);
-    }
+    const mKey = this.manifestKey(cfg);
+    // 远程删除对账：必须在 changed==0 提前返回之前完成
+    const rec = await this.reconcileRemote(cfg, refName, targets.map((t) => t.path));
+    const manifest = rec.manifest;
+    const deleted = rec.moved.length;
+    const droppedByRule = rec.plan.dropped.filter((d) => d.reason !== 'user-skipped').length;
+    const reportDeletion = () => {
+      if (deleted > 0 && rec.listKey) new Notice(this.t('incr_deleted', { n: deleted, list: rec.listKey }), 10000);
+      if (droppedByRule > 0) new Notice(this.t('incr_ignored', { n: droppedByRule }), 8000);
+      if (rec.failed.length > 0) new Notice(this.t('incr_del_failed', { n: rec.failed.length }), 10000);
+      if (rec.userSkipped > 0) new Notice(this.t('incr_del_skipped', { n: rec.userSkipped }), 8000);
+    };
 
     // 变更集 = 远端有变（底账 sha 不同）+ 本地缺失（底账最新但本地文件不存在）。
     // 本地缺失补下（优化点③-lite）：换本地目标目录、误删文件后，增量也能自愈，不再出现
@@ -762,6 +1031,7 @@ class GitPullPlugin extends Plugin {
       notice.hide();
       if (deleted > 0) new Notice(this.t('incr_done', { n: 0, m: 0, d: deleted, s: 0 }), 8000);
       else new Notice(this.t('incr_none', { total: targets.length }), 8000);
+      reportDeletion();
       return;
     }
     notice.setMessage(this.t('incr_start', { n: 0, total: changed.length, skip }));
@@ -775,7 +1045,7 @@ class GitPullPlugin extends Plugin {
     let dirty = 0;
     const skipped = [];
     for (const t of changed) {
-      if (t.size > BIG_FILE) { skipped.push(t.key); manifest.files[t.path] = t.sha; continue; }
+      if (t.size > BIG_FILE) { skipped.push(t.key); manifest.files[t.path] = t.sha; this.markIgnored(manifest, t.path, 'big'); continue; }
       if (this._cancelAll) {
         if (dirty > 0) await this.saveManifestSafe(mKey, manifest);
         const e = new Error('aborted'); e.code = 'aborted'; throw e;
@@ -813,7 +1083,7 @@ class GitPullPlugin extends Plugin {
           }
         }
       }
-      if (tooBig) { skipped.push(t.key); manifest.files[t.path] = t.sha; continue; }
+      if (tooBig) { skipped.push(t.key); manifest.files[t.path] = t.sha; this.markIgnored(manifest, t.path, 'big'); continue; }
       if (!bytes) {
         if (lastErr) throw lastErr;
         throw new Error(this.t('clone_fail', { reason: 'blob ' + t.path + ' (empty content)' }));
@@ -822,6 +1092,7 @@ class GitPullPlugin extends Plugin {
       await this.ensureDirFor(localPath);
       await this.app.vault.adapter.writeBinary(localPath, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
       manifest.files[t.path] = t.sha;
+      if (manifest.ignored) delete manifest.ignored[t.path]; // 重新落盘 → 不再处于「被忽略」状态
       dirty++;
       done++;
       if (dirty >= 20) { await this.saveManifestSafe(mKey, manifest); dirty = 0; }
@@ -836,6 +1107,7 @@ class GitPullPlugin extends Plugin {
       const list = skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ' …' : '');
       new Notice(this.t('incr_skipped', { n: skipped.length, list }), 8000);
     }
+    reportDeletion();
   }
 
   // ---------------- 级联下拉数据（仓库 → 分支 → 子目录；仅设置页低频调用） ----------------
@@ -930,6 +1202,33 @@ class FolderSuggest extends AbstractInputSuggest {
     this._inputEl.value = item.path;
     this.close();
     if (this._onPick) void this._onPick(item.path);
+  }
+}
+
+/** 删除前核对清单：关闭/跳过一律按「不删」处理，本地文件保持不变 */
+class DeletionReviewModal extends Modal {
+  constructor(app, opts) {
+    super(app);
+    this.opts = opts;
+  }
+  onOpen() {
+    const o = this.opts;
+    const { contentEl } = this;
+    contentEl.createDiv({ cls: 'setting-item-name', text: o.title });
+    contentEl.createDiv({ cls: 'setting-item-description', text: o.desc });
+    const list = contentEl.createDiv({ cls: 'xgp-del-list' });
+    for (const p of o.paths.slice(0, 20)) list.createDiv({ cls: 'xgp-del-item', text: p });
+    if (o.paths.length > 20) list.createDiv({ cls: 'xgp-del-item', text: o.more(o.paths.length - 20) });
+    const bar = contentEl.createDiv({ cls: 'modal-button-container' });
+    const skip = bar.createEl('button', { text: o.skip });
+    skip.addEventListener('click', () => o.onResolve(false));
+    const ok = bar.createEl('button', { cls: 'mod-cta', text: o.confirm });
+    ok.addEventListener('click', () => o.onResolve(true));
+  }
+  onClose() {
+    this.contentEl.empty();
+    // 直接关闭（Esc/点遮罩）也算跳过：不合规的删除一律不执行
+    if (this.opts) this.opts.onResolve(false);
   }
 }
 
