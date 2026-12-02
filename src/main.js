@@ -17,7 +17,8 @@ try { isogit = require('./isogit.bundle.js'); } catch (e) {
 
 const PLUGIN_ID = 'xu-git-pull';
 const REPO_URL = 'https://github.com/xcloud-ai/xu-git-pull';
-const CLONE_TIMEOUT_MS = 300000; // 整仓克隆超时：手机慢网拉大包可能要几分钟
+const CLONE_TIMEOUT_MS = 300000; // 单个 git 请求超时（大仓慢网 upload-pack 可能要几分钟）
+const API_TIMEOUT_MS = 60000; // API 请求超时：禁止 verify/tree/blob 无限挂起
 const CLONE_FS_DB = 'xu-git-pull-fs';
 const CLONE_DIR = '/repo';
 // 设备本地状态文件：覆盖会让手机端插件「消失」/工作区错乱，恒排除且不可配置
@@ -43,7 +44,8 @@ const DEFAULT_SETTINGS = {
   },
   downloadMode: { desktop: 'clone', mobile: 'clone' },
   ratePerMin: { github: 60, gitcode: 40, gitee: 50 },
-  includeObsidian: true,
+  // 显式允许覆盖 .obsidian：默认关闭；关闭时整个 .obsidian/** 受保护
+  allowObsidianOverwrite: false,
   keepAwake: true,
   exclude: '',
 };
@@ -84,7 +86,8 @@ function normalizeSettings(raw) {
     const v = Math.floor(raw.ratePerMin);
     out.ratePerMin = { github: v, gitcode: v, gitee: v };
   }
-  out.includeObsidian = raw && typeof raw.includeObsidian === 'boolean' ? raw.includeObsidian : d.includeObsidian;
+  // 旧版 includeObsidian 不再读取：安全默认（保护 .obsidian），需要覆盖必须显式开启新开关
+  out.allowObsidianOverwrite = raw && typeof raw.allowObsidianOverwrite === 'boolean' ? raw.allowObsidianOverwrite : false;
   out.keepAwake = raw && typeof raw.keepAwake === 'boolean' ? raw.keepAwake : d.keepAwake;
   out.exclude = raw && typeof raw.exclude === 'string' ? raw.exclude : '';
   return out;
@@ -98,6 +101,54 @@ const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 function trimSlashes(s) {
   return String(s || '').replace(/^\/+/, '').replace(/\/+$/, '');
+}
+
+function makeAbortError(message) {
+  const e = new Error(message || 'aborted');
+  e.code = 'aborted';
+  return e;
+}
+
+/**
+ * 远端路径 → 可信的 POSIX 相对路径。所有过滤/归因/写盘必须先过这里，杜绝
+ * 反斜杠、`..`、绝对路径、盘符、百分号编码、控制字符造成的绕过。
+ * 返回 null 表示不安全；allowEmpty 时空串合法（用于 remotePath/localPath）。
+ */
+function sanitizeRelPath(input, opts) {
+  const allowEmpty = !!(opts && opts.allowEmpty);
+  if (input == null) return allowEmpty ? '' : null;
+  let p = String(input);
+  if (/[\u0000-\u001f\u007f]/.test(p)) return null;
+  if (/%[0-9a-fA-F]{2}/.test(p)) return null;
+  p = p.replace(/\\/g, '/');
+  if (/^[A-Za-z]:/.test(p)) return null;
+  if (p.startsWith('/') || p.includes('//')) return null;
+  const out = [];
+  for (const seg of p.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') return null;
+    out.push(seg);
+  }
+  const joined = out.join('/');
+  if (!joined) return allowEmpty ? '' : null;
+  return joined;
+}
+
+/**
+ * .obsidian 保护（大小写不敏感）：
+ * - community-plugins.json / workspace.json 恒保护（任意层级 basename）；
+ * - 未显式允许时整个 .obsidian/** 保护；
+ * - 显式允许后仍恒保护上述两个设备本地状态文件。
+ */
+function isProtectedPath(key, includeObsidian) {
+  const lower = String(key || '').toLowerCase();
+  const base = lower.split('/').pop();
+  if (base === 'community-plugins.json' || base === 'workspace.json') return true;
+  if (lower === '.obsidian' || lower.startsWith('.obsidian/')) {
+    if (!includeObsidian) return true;
+    if (lower === '.obsidian/community-plugins.json' || lower === '.obsidian/workspace.json') return true;
+  }
+  return false;
 }
 
 /** glob 行编译为正则；匹配 / 分隔的相对路径。
@@ -174,7 +225,7 @@ const I18N = {
     set_mode_clone: '全量覆盖（整仓克隆，桌面推荐）',
     set_mode_incr: '限速增量（逐文件下载，手机/大仓推荐）',
     set_rpm: '每分钟请求数', set_rpm_desc: '限速增量的下载节奏；0 = 全速（易触发平台限流）',
-    set_obsidian: '下载 .obsidian 配置目录', set_obsidian_desc: '开启后插件与外观配置跟随仓库同步；不希望覆盖本机配置时手动关闭',
+    set_obsidian: '显式允许覆盖 .obsidian 配置目录', set_obsidian_desc: '默认关闭：保护 plugins/**（main.js/manifest.json/data.json/styles.css）、app.json、appearance.json、hotkeys.json、community-plugins.json、workspace.json 等本机配置。开启后会覆盖本机插件与外观设置，请先确认仓库里的 .obsidian 可信；community-plugins.json 与 workspace.json 仍恒受保护',
     set_exclude: '额外排除规则（每行一个 glob）', set_exclude_desc: '已内置排除 .git/、.trash/、community-plugins.json、workspace.json；** 跨级、* 单级、tmp/ 匹配整个目录',
     set_pull: '立即拉取', set_pull_desc: '按当前配置从远程同步到本地',
     set_stop: '停止下载', set_stop_desc: '中断插件正在进行的下载（克隆/增量全程生效，点击即停）',
@@ -193,6 +244,7 @@ const I18N = {
     notice_repo_not_found: '仓库不存在或无权访问（404），请检查仓库名与 Token 权限',
     notice_rate_limited: 'API 限流中，请稍后重试',
     notice_ref_not_found: '分支不存在：{ref}',
+    notice_path_invalid: '路径不安全：不允许绝对路径、盘符、..、反斜杠或百分号编码',
     notice_aborted_simple: '已取消',
     notice_token_doc_copy: 'Token 创建页链接已复制',
     clone_checking: '正在验证远程仓库…',
@@ -204,6 +256,10 @@ const I18N = {
     clone_fail_mobile_hint: '手机端内存不足可能导致克隆失败，建议切换到「限速增量」模式',
     err_download_timeout: '下载超时：网络无响应',
     incremental_hint: '限速增量同步：{rpm} 个/分钟，只下载有变更的文件',
+    incremental_hint_full: '限速增量同步：不限速（全速），只下载有变更的文件',
+    status_wait_release: '等待连接释放…',
+    incr_write_failed: '增量同步：{n} 个文件写入失败，已记录，下次将重试',
+    write_failed_files: '{n} 个文件写入失败，已记录，下次将重试',
     incr_tree: '正在获取远程文件清单…',
     incr_start: '增量下载 {n}/{total}（{skip} 个无变更跳过）',
     incr_wait: '触发限流，等待 {s}s 后重试…',
@@ -245,7 +301,7 @@ const I18N = {
     set_mode_clone: 'Full clone (desktop recommended)',
     set_mode_incr: 'Rate-limited incremental (mobile/large repos)',
     set_rpm: 'Requests per minute', set_rpm_desc: 'Pace of incremental downloads; 0 = full speed (may trigger rate limits)',
-    set_obsidian: 'Sync .obsidian config folder', set_obsidian_desc: 'Sync plugin and appearance config from the repo; turn off to protect local settings',
+    set_obsidian: 'Explicitly allow overwriting .obsidian', set_obsidian_desc: 'Off by default: protects plugins/** (main.js/manifest.json/data.json/styles.css), app.json, appearance.json, hotkeys.json, community-plugins.json, workspace.json. Turning it on overwrites local plugin/appearance settings — only do so if the repo config is trusted; community-plugins.json and workspace.json stay protected either way',
     set_exclude: 'Extra exclude rules (one glob per line)', set_exclude_desc: '.git/, .trash/, community-plugins.json, workspace.json always excluded; ** spans levels, * single level, tmp/ matches a whole folder',
     set_pull: 'Pull now', set_pull_desc: 'Sync from remote with current settings',
     set_stop: 'Stop download', set_stop_desc: 'Abort any in-progress download (clone and incremental alike, stops immediately)',
@@ -264,6 +320,7 @@ const I18N = {
     notice_repo_not_found: 'Repository not found or no access (404), check repo name and token scope',
     notice_rate_limited: 'Rate limited, please retry later',
     notice_ref_not_found: 'Branch not found: {ref}',
+    notice_path_invalid: 'Unsafe path: absolute paths, drive letters, .., backslashes and percent-encoding are not allowed',
     notice_aborted_simple: 'Cancelled',
     notice_token_doc_copy: 'Token creation link copied',
     clone_checking: 'Verifying remote repository…',
@@ -275,6 +332,10 @@ const I18N = {
     clone_fail_mobile_hint: 'Mobile memory may be insufficient for cloning; switch to rate-limited incremental mode',
     err_download_timeout: 'Download timed out: no network response',
     incremental_hint: 'Incremental sync: {rpm} files/min, only changed files are downloaded',
+    incremental_hint_full: 'Incremental sync: unlimited speed, only changed files are downloaded',
+    status_wait_release: 'Waiting for connection release…',
+    incr_write_failed: 'Incremental: {n} files failed to write; recorded and will retry next run',
+    write_failed_files: '{n} files failed to write; recorded and will retry next run',
     incr_tree: 'Fetching remote file list…',
     incr_start: 'Incremental {n}/{total} ({skip} unchanged skipped)',
     incr_wait: 'Rate limited, retrying in {s}s…',
@@ -323,11 +384,11 @@ const createGitHttp = (plugin) => ({
     }
     let res;
     try {
-      res = await requestUrl({
+      res = await plugin.trackedRequest({
         url, method: method || 'GET', headers: h,
         body: payload ? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength) : undefined,
         throw: false,
-      });
+      }, CLONE_TIMEOUT_MS);
     } catch (e) {
       if (e && e.response) res = e.response;
       else throw e;
@@ -355,6 +416,7 @@ class GitPullPlugin extends Plugin {
     this._pullBusy = false;
     this._cancelAll = false;
     this._activeAbort = null;
+    this._inFlight = new Set(); // 已发出、底层尚未 settle 的请求：停止后仍需等它们结束才允许下一次拉取
 
     this.addRibbonIcon('download-cloud', this.t('ribbon_pull'), () => this.pull());
     this.addCommand({ id: 'pull', name: this.t('cmd_pull'), callback: () => this.pull() });
@@ -390,6 +452,62 @@ class GitPullPlugin extends Plugin {
     await this.saveData(JSON.parse(JSON.stringify(this.settings)));
   }
 
+  /**
+   * 所有网络请求的统一入口：登记在途请求 + 超时。
+   * Obsidian 的 requestUrl 不支持 AbortSignal，无法真正中断底层传输；因此停止时立即
+   * 让等待方以 aborted 结束（UI 立刻响应），底层请求继续跑但被 _inFlight 记录，
+   * 拉取 busy 会一直保持到它 settle，避免出现两次传输重叠。
+   */
+  trackedRequest(options, timeoutMs) {
+    if (!this._inFlight) this._inFlight = new Set();
+    if (this._cancelAll) return Promise.reject(makeAbortError());
+    const entry = { timer: null, abort: null };
+    const underlying = Promise.resolve().then(() => requestUrl(options));
+    const wait = new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (fn, v) => {
+        if (done) return;
+        done = true;
+        if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+        fn(v);
+      };
+      entry.abort = () => finish(reject, makeAbortError());
+      underlying.then((v) => finish(resolve, v), (e) => finish(reject, e));
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => finish(reject, Object.assign(new Error('request timeout'), { code: 'timeout' })), timeoutMs);
+      }
+    });
+    this._inFlight.add(entry);
+    // 无论成功/失败/已被停止，都以底层真正 settle 为释放条件
+    underlying.then(() => {}, () => {}).then(() => { this._inFlight.delete(entry); });
+    return wait;
+  }
+
+  /** 让所有等待中的请求立刻以 aborted 结束（底层传输仍在跑，由 drainInFlight 兜底等待） */
+  abortInFlight() {
+    for (const entry of Array.from(this._inFlight || [])) {
+      try { if (entry.abort) entry.abort(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  /** 等待底层请求真正结束；期间保持 busy，禁止第二次拉取 */
+  async drainInFlight() {
+    if (!this._inFlight || this._inFlight.size === 0) return;
+    if (this._statusEl) this._statusEl.setText('⬇ ' + this.t('status_wait_release'));
+    while (this._inFlight.size > 0) await sleep(100);
+    if (this._statusEl) this._statusEl.setText('');
+  }
+
+  /** 可中断的等待：停止/卸载后最迟 250ms 内退出，避免长 sleep 拖住 busy */
+  async sleepAbortable(ms) {
+    const end = Date.now() + Math.max(0, ms);
+    while (Date.now() < end) {
+      if (this._cancelAll) throw makeAbortError();
+      await sleep(Math.min(250, end - Date.now()));
+    }
+    if (this._cancelAll) throw makeAbortError();
+  }
+
   /** 当前平台的令牌 */
   token() {
     const t = this.settings.tokens || {};
@@ -419,9 +537,18 @@ class GitPullPlugin extends Plugin {
     if (!repoRaw) return { error: this.t('notice_no_repo') };
     const m = repoRaw.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_./-]+?)(?:\.git)?$/);
     if (!m) return { error: this.t('notice_repo_invalid') };
+    const badSeg = (s) => s.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+    if (badSeg(m[1]) || badSeg(m[2]) || m[2].startsWith('/')) return { error: this.t('notice_repo_invalid') };
     const pf = this.settings.profiles[this.settings.platform];
+    const rawRemote = String(pf.remotePath || '');
+    const rawLocal = String(pf.localPath || '');
+    // 先判断「是否为空」，再对非空原值做安全校验：绝对路径必须报错，不能被 trim 洗白
+    const remotePath = trimSlashes(rawRemote) === '' ? '' : sanitizeRelPath(rawRemote);
+    const localPath = trimSlashes(rawLocal) === '' ? '' : sanitizeRelPath(rawLocal);
+    if (remotePath === null || localPath === null) return { error: this.t('notice_path_invalid') };
+    const allowObsidian = !!this.settings.allowObsidianOverwrite;
     const patterns = ['.git/**', '.trash/**'].concat(BUILTIN_EXCLUDES);
-    if (!this.settings.includeObsidian) patterns.push('.obsidian/**');
+    if (!allowObsidian) patterns.push('.obsidian/**');
     const matchers = patterns
       .concat(String(this.settings.exclude || '').split('\n').map((s) => s.trim()))
       .map(compileGlob)
@@ -431,9 +558,9 @@ class GitPullPlugin extends Plugin {
       owner: m[1],
       repo: m[2],
       ref: trimSlashes(pf.ref),
-      remotePath: trimSlashes(pf.remotePath),
-      localPath: trimSlashes(pf.localPath),
-      includeObsidian: !!this.settings.includeObsidian,
+      remotePath,
+      localPath,
+      includeObsidian: allowObsidian,
       matchers,
     };
   }
@@ -441,7 +568,7 @@ class GitPullPlugin extends Plugin {
   async apiGetJson(url) {
     let res;
     try {
-      res = await requestUrl({ url, method: 'GET', headers: this.headers() });
+      res = await this.trackedRequest({ url, method: 'GET', headers: this.headers() }, API_TIMEOUT_MS);
     } catch (err) {
       if (err && err.status === 401) throw Object.assign(new Error(this.t('notice_unauthorized')), { code: 'unauthorized' });
       if (err && (err.status === 404 || err.status === 422)) throw Object.assign(new Error(this.t('notice_repo_not_found')), { code: 'not_found' });
@@ -652,13 +779,12 @@ class GitPullPlugin extends Plugin {
 
   /** 缺失归因：返回 null 才算「远端确认删除」；返回字符串表示本地规则已解释，禁止删本地文件 */
   classifyMissing(p, prefix, cfg, manifest) {
-    if (!p || p.split('/').includes('..')) return 'out-of-scope';
-    if (prefix && !p.startsWith(prefix)) return 'out-of-scope';
-    const key = prefix ? p.slice(prefix.length) : p;
+    const safe = sanitizeRelPath(p);
+    if (!safe || safe !== p) return 'unsafe-path'; // 旧账里的反斜杠/.. 等一律只摘账，不碰本地
+    if (prefix && !safe.startsWith(prefix)) return 'out-of-scope';
+    const key = prefix ? safe.slice(prefix.length) : safe;
     if (!key) return 'out-of-scope';
-    if (key === '.obsidian' || key.startsWith('.obsidian/')) {
-      if (cfg.includeObsidian === false) return 'obsidian-off';
-    }
+    if (isProtectedPath(key, cfg.includeObsidian)) return 'obsidian-off';
     if (matchAny(key, cfg.matchers)) return 'excluded';
     const meta = manifest.ignored && manifest.ignored[p];
     if (meta && meta.reason === 'big') return 'big';
@@ -718,6 +844,7 @@ class GitPullPlugin extends Plugin {
     }
     const listKey = normalizePath(root + '/deleted.md');
     const rows = plan.delete.map((p) => ['`' + p + '`', '待移入回收目录', '—']);
+    const fmtRow = (r) => '| ' + r.map((c) => String(c).replace(/\|/g, '\\|')).join(' | ') + ' |';
     const render = (r) => [
       '# 增量同步删除清单 ' + stamp,
       '',
@@ -729,7 +856,7 @@ class GitPullPlugin extends Plugin {
       '',
       '| 远端路径 | 状态 | 回收位置 |',
       '| --- | --- | --- |',
-      ...r,
+      ...r.map(fmtRow),
       '',
     ].join('\n');
     // 清单必须先落盘成功：写不出来就不删，宁可漏删也不留无记录的删除
@@ -812,7 +939,7 @@ class GitPullPlugin extends Plugin {
     this._pullBusy = true;
     const n1 = new Notice(this.t('clone_checking'), 0);
     this._cancelAll = false;
-    this._activeAbort = () => { this._cancelAll = true; };
+    this._activeAbort = () => { this._cancelAll = true; this.abortInFlight(); };
     if (this._statusEl) {
       this._statusEl.setAttribute('title', this.t('statusbar_cancel_hint'));
       this._statusEl.setText('⬇ ' + this.t('clone_checking'));
@@ -822,8 +949,8 @@ class GitPullPlugin extends Plugin {
       const platKey = Platform.isMobile ? 'mobile' : 'desktop';
       const dm = (this.settings.downloadMode && this.settings.downloadMode[platKey]) || 'clone';
       if (dm === 'incremental') {
-        const rpm = (this.settings.ratePerMin && this.settings.ratePerMin[this.settings.platform]) || 40;
-        const msg = this.t('incremental_hint', { rpm });
+        const rpm = this.effectiveRpm();
+        const msg = rpm > 0 ? this.t('incremental_hint', { rpm }) : this.t('incremental_hint_full');
         n1.setMessage(msg);
         new Notice(msg, 4000);
         await this.pullIncremental(cfg, n1);
@@ -833,16 +960,27 @@ class GitPullPlugin extends Plugin {
     } catch (err) {
       n1.hide();
       if (this._cancelAll || (err && err.code === 'aborted')) { new Notice(this.t('notice_aborted_simple'), 4000); return; }
+      if (err && err.code === 'timeout') { new Notice(this.t('err_download_timeout'), 6000); return; }
       if (err && err.code === 'verify') { new Notice(err.message, 6000); return; }
       console.error('[' + PLUGIN_ID + '] pull failed:', err);
       if (Platform.isMobile) new Notice(this.t('clone_fail_mobile_hint'), 8000);
       new Notice(this.t('clone_fail', { reason: String((err && err.message) || err) }), 6000);
     } finally {
       void this.releaseWakeLock();
-      this._pullBusy = false;
       this._activeAbort = null;
+      // 停止/超时后底层请求可能仍在传输：保持 busy 直到真正 settle，绝不允许两次传输重叠
+      await this.drainInFlight();
+      this._pullBusy = false;
       if (this._statusEl) this._statusEl.setText('');
     }
+  }
+
+  /** 当前平台限速：0 = 全速（不能被 `|| 40` 吞掉）；未配置时回退平台默认值 */
+  effectiveRpm() {
+    const raw = this.settings.ratePerMin ? this.settings.ratePerMin[this.settings.platform] : undefined;
+    const n = Number(raw);
+    if (raw !== undefined && raw !== null && raw !== '' && Number.isFinite(n) && n >= 0) return Math.floor(n);
+    return this.platformCfg().rpm || 40;
   }
 
   /** 停止当前下载：置 _cancelAll 标志位，克隆/增量全链路的检查点（清单获取/逐文件下载/写盘前）立即抛 aborted，
@@ -883,8 +1021,9 @@ class GitPullPlugin extends Plugin {
       vS = Math.max(1, Math.round((Date.now() - tv) / 1000));
     }
     const ref = cfg.ref || undefined;
+    const refName = cfg.ref || 'HEAD';
     const refLabel = cfg.ref || this.t('ref_default');
-    if (this._cancelAll) { const e = new Error('aborted'); e.code = 'aborted'; throw e; }
+    if (this._cancelAll) throw makeAbortError();
 
     notice.setMessage(this.t('clone_verified', { repo: cfg.owner + '/' + cfg.repo, ref: refLabel }));
     const fsp = this.cloneFs();
@@ -900,23 +1039,17 @@ class GitPullPlugin extends Plugin {
       notice.setMessage(this.t('clone_progress', { s }));
       if (this._statusEl) this._statusEl.setText('⬇ ' + this.t('clone_progress', { s }));
     }, 1000);
-    let timeoutId = null;
     try {
-      await Promise.race([
-        isogit.git.clone({
-          fs: fsp, http: this.gitHttp(), url, dir: CLONE_DIR,
-          depth: 1, singleBranch: true, ref, noCheckout: true,
-        }),
-        new Promise((_, reject) => {
-          timeoutId = setTimeout(() => reject(new Error(this.t('err_download_timeout'))), CLONE_TIMEOUT_MS);
-        }),
-      ]);
+      // 超时由 trackedRequest 的单个请求超时兜底；不再用 Promise.race 假装取消（底层仍在传输）
+      await isogit.git.clone({
+        fs: fsp, http: this.gitHttp(), url, dir: CLONE_DIR,
+        depth: 1, singleBranch: true, ref, noCheckout: true,
+      });
     } finally {
       clearInterval(hb);
-      if (timeoutId) clearTimeout(timeoutId);
     }
 
-    if (this._cancelAll) { const e = new Error('aborted'); e.code = 'aborted'; throw e; }
+    if (this._cancelAll) throw makeAbortError();
     try {
       const t2 = Date.now();
       const headOid = await isogit.git.resolveRef({ fs: fsp, dir: CLONE_DIR, ref: 'HEAD' });
@@ -932,42 +1065,64 @@ class GitPullPlugin extends Plugin {
       };
       await walkTree(commit.commit.tree, '');
       const prefix = cfg.remotePath ? cfg.remotePath.replace(/\/+$/, '') + '/' : '';
-      const targets = all.filter((it) => {
-        if (it.path.split('/').includes('..')) return false;
-        const key = prefix ? (it.path.startsWith(prefix) ? it.path.slice(prefix.length) : null) : it.path;
-        if (key === null || key === '') return false;
-        return !matchAny(key, cfg.matchers);
-      });
+      // 与增量完全一致：先规范化路径，再过滤/保护，最后才允许落地
+      const targets = [];
+      for (const it of all) {
+        const full = sanitizeRelPath(it.path);
+        if (!full) continue;
+        if (full === '.git' || full.startsWith('.git/') || full === '.trash' || full.startsWith('.trash/')) continue;
+        const key = prefix ? (full.startsWith(prefix) ? full.slice(prefix.length) : null) : full;
+        if (!key) continue;
+        const safeKey = sanitizeRelPath(key);
+        if (!safeKey) continue;
+        if (isProtectedPath(safeKey, cfg.includeObsidian)) continue;
+        if (matchAny(safeKey, cfg.matchers)) continue;
+        targets.push({ path: full, key: safeKey, oid: it.oid });
+      }
       let written = 0;
       let skipped = 0;
+      let failed = 0;
       const manifestMap = {};
       for (const it of targets) {
-        if (this._cancelAll) { const e = new Error('aborted'); e.code = 'aborted'; throw e; }
-        const key = prefix ? it.path.slice(prefix.length) : it.path;
-        manifestMap[it.path] = it.oid;
-        const localPath = normalizePath(cfg.localPath ? cfg.localPath + '/' + key : key);
+        if (this._cancelAll) throw makeAbortError();
+        const localPath = normalizePath(cfg.localPath ? cfg.localPath + '/' + it.key : it.key);
         try {
           const buf = await this.app.vault.adapter.readBinary(localPath);
           const { oid: localOid } = await isogit.git.hashBlob({ object: new Uint8Array(buf) });
-          if (localOid === it.oid) { skipped++; continue; }
+          if (localOid === it.oid) { skipped++; manifestMap[it.path] = it.oid; continue; }
         } catch (e) { /* 本地不存在/读取失败 → 覆盖写 */ }
-        const { blob } = await isogit.git.readBlob({ fs: fsp, dir: CLONE_DIR, oid: it.oid });
-        await this.ensureDirFor(localPath);
-        await this.app.vault.adapter.writeBinary(localPath, blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
-        written++;
-        notice.setMessage(this.t('write_progress', { i: written, n: targets.length }));
-        if (this._statusEl) this._statusEl.setText('⬇ ' + this.t('write_progress', { i: written, n: targets.length }));
+        try {
+          const { blob } = await isogit.git.readBlob({ fs: fsp, dir: CLONE_DIR, oid: it.oid });
+          await this.ensureDirFor(localPath);
+          await this.app.vault.adapter.writeBinary(localPath, blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+          manifestMap[it.path] = it.oid;
+          written++;
+        } catch (e) {
+          // 单文件失败不中断整轮；不在底账登记 → 下次重拉会重试
+          failed++;
+          console.error('[' + PLUGIN_ID + '] clone write failed:', it.path, (e && e.message) || e);
+        }
+        notice.setMessage(this.t('write_progress', { i: written + failed, n: targets.length }));
+        if (this._statusEl) this._statusEl.setText('⬇ ' + this.t('write_progress', { i: written + failed, n: targets.length }));
+      }
+      // 克隆模式同样按底账对账远程删除（移入回收目录），与增量口径一致
+      let rec = null;
+      if (!this._cancelAll) {
+        try { rec = await this.reconcileRemote(cfg, refName, targets.map((t) => t.path)); }
+        catch (e) { console.error('[' + PLUGIN_ID + '] clone reconcile failed:', (e && e.message) || e); }
       }
       try {
         const mKey = this.manifestKey(cfg);
+        const base = rec ? rec.manifest : this.emptyManifest(cfg);
         await this.ensureDirFor(mKey);
-        await this.app.vault.adapter.write(mKey, JSON.stringify({ ...this.emptyManifest(cfg), files: manifestMap }));
+        await this.app.vault.adapter.write(mKey, JSON.stringify({ ...base, files: manifestMap }));
       } catch (e) { /* 底账失败只影响下次增量效率 */ }
       const cS = Math.max(1, Math.round((t2 - t1) / 1000));
       const wS = Math.max(1, Math.round((Date.now() - t2) / 1000));
       notice.hide();
       new Notice(this.t('clone_ok', { n: written, m: all.length - targets.length, s: skipped, v: vS, c: cS, w: wS }), 8000);
-      console.log('[' + PLUGIN_ID + '] clone: verify=' + vS + 's clone=' + cS + 's write=' + wS + 's (' + written + ' written, ' + skipped + ' skipped)');
+      if (failed > 0) new Notice(this.t('write_failed_files', { n: failed }), 8000);
+      console.log('[' + PLUGIN_ID + '] clone: verify=' + vS + 's clone=' + cS + 's write=' + wS + 's (' + written + ' written, ' + skipped + ' skipped, ' + failed + ' failed)');
     } finally {
       try {
         await this.fsRmrf(fsp, CLONE_DIR + '/.git');
@@ -987,7 +1142,7 @@ class GitPullPlugin extends Plugin {
     if (cfg.ref && !(refs.heads && refs.heads[cfg.ref] !== undefined)) {
       throw Object.assign(new Error(this.t('notice_ref_not_found', { ref: cfg.ref })), { code: 'verify' });
     }
-    if (this._cancelAll) { const e = new Error('aborted'); e.code = 'aborted'; throw e; }
+    if (this._cancelAll) throw makeAbortError();
     notice.setMessage(this.t('incr_tree'));
     const data = await this.fetchTreeAll(owner, repo, refName);
     if (data.truncated) throw new Error(this.t('incr_truncated'));
@@ -996,16 +1151,17 @@ class GitPullPlugin extends Plugin {
     const targets = [];
     for (const it of data.tree || []) {
       if (it.type !== 'blob') continue;
-      const p = String(it.path || '');
-      if (p === '' || p.startsWith('.git/') || p.startsWith('.trash/')) continue;
-      if (p.split('/').includes('..')) continue;
+      // 先规范化再过滤：反斜杠/绝对路径/.. 等在这里全部出局，后续不再出现原始路径
+      const p = sanitizeRelPath(it.path);
+      if (!p) continue;
+      if (p === '.git' || p.startsWith('.git/') || p === '.trash' || p.startsWith('.trash/')) continue;
       const key = prefix ? (p.startsWith(prefix) ? p.slice(prefix.length) : null) : p;
-      if (key === null || key === '') continue;
-      if (key === '.obsidian' || key.startsWith('.obsidian/')) {
-        if (!this.settings.includeObsidian) continue;
-      }
-      if (matchAny(key, cfg.matchers)) continue;
-      targets.push({ key, path: p, sha: it.sha, size: Number(it.size) || 0 });
+      if (!key) continue;
+      const safeKey = sanitizeRelPath(key);
+      if (!safeKey) continue;
+      if (isProtectedPath(safeKey, cfg.includeObsidian)) continue;
+      if (matchAny(safeKey, cfg.matchers)) continue;
+      targets.push({ key: safeKey, path: p, sha: it.sha, size: Number(it.size) || 0 });
     }
 
     const mKey = this.manifestKey(cfg);
@@ -1047,21 +1203,22 @@ class GitPullPlugin extends Plugin {
     notice.setMessage(this.t('incr_start', { n: 0, total: changed.length, skip }));
     if (this._statusEl) this._statusEl.setText('⬇ 0/' + changed.length);
 
-    const rpm = (this.settings.ratePerMin && this.settings.ratePerMin[this.settings.platform]) || 40;
+    const rpm = this.effectiveRpm();
     const gap = rpm > 0 ? Math.ceil(60000 / rpm) : 0;
     const blobBase = this.apiBase() + '/repos/' + owner + '/' + repo + '/git/blobs/';
     let lastTs = 0;
     let done = 0;
     let dirty = 0;
+    let writeFailed = 0;
     const skipped = [];
     for (const t of changed) {
       if (t.size > BIG_FILE) { skipped.push(t.key); manifest.files[t.path] = t.sha; this.markIgnored(manifest, t.path, 'big'); continue; }
       if (this._cancelAll) {
         if (dirty > 0) await this.saveManifestSafe(mKey, manifest);
-        const e = new Error('aborted'); e.code = 'aborted'; throw e;
+        throw makeAbortError();
       }
       const now = Date.now();
-      if (lastTs > 0 && gap > 0 && now - lastTs < gap) await sleep(gap - (now - lastTs));
+      if (lastTs > 0 && gap > 0 && now - lastTs < gap) await this.sleepAbortable(gap - (now - lastTs));
       lastTs = Date.now();
       let bytes = null;
       let lastErr = null;
@@ -1069,7 +1226,7 @@ class GitPullPlugin extends Plugin {
       for (let attempt = 0; attempt <= 5; attempt++) {
         if (this._cancelAll) {
           if (dirty > 0) await this.saveManifestSafe(mKey, manifest);
-          const e = new Error('aborted'); e.code = 'aborted'; throw e;
+          throw makeAbortError();
         }
         try {
           const info = await this.apiGetJson(blobBase + t.sha);
@@ -1084,12 +1241,12 @@ class GitPullPlugin extends Plugin {
           if (attempt < 5 && (err.code === 'rate_limited' || err.status === 429)) {
             notice.setMessage(this.t('incr_wait', { s: 60 }));
             if (this._statusEl) this._statusEl.setText('⬇ ' + done + '/' + changed.length + ' (...60s)');
-            await sleep(60000);
+            await this.sleepAbortable(60000);
             notice.setMessage(this.t('incr_start', { n: done, total: changed.length, skip }));
           } else if (err.code === 'unauthorized' || err.code === 'not_found') {
             throw err;
           } else {
-            await sleep(1000 * (attempt + 1));
+            await this.sleepAbortable(1000 * (attempt + 1));
           }
         }
       }
@@ -1099,20 +1256,30 @@ class GitPullPlugin extends Plugin {
         throw new Error(this.t('clone_fail', { reason: 'blob ' + t.path + ' (empty content)' }));
       }
       const localPath = normalizePath(cfg.localPath ? cfg.localPath + '/' + t.key : t.key);
-      await this.ensureDirFor(localPath);
-      await this.app.vault.adapter.writeBinary(localPath, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-      manifest.files[t.path] = t.sha;
-      if (manifest.ignored) delete manifest.ignored[t.path]; // 重新落盘 → 不再处于「被忽略」状态
-      dirty++;
-      done++;
+      try {
+        await this.ensureDirFor(localPath);
+        await this.app.vault.adapter.writeBinary(localPath, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        manifest.files[t.path] = t.sha;
+        if (manifest.ignored) delete manifest.ignored[t.path]; // 重新落盘 → 不再处于「被忽略」状态
+        dirty++;
+        done++;
+      } catch (e) {
+        // 单文件写失败：记录后继续整轮，底账不登记（下次自动重试）
+        writeFailed++;
+        delete manifest.files[t.path];
+        this.markIgnored(manifest, t.path, 'write-failed');
+        dirty++;
+        console.error('[' + PLUGIN_ID + '] incremental write failed:', t.path, (e && e.message) || e);
+      }
       if (dirty >= 20) { await this.saveManifestSafe(mKey, manifest); dirty = 0; }
-      notice.setMessage(this.t('incr_start', { n: done, total: changed.length, skip }));
-      if (this._statusEl) this._statusEl.setText('⬇ ' + done + '/' + changed.length);
+      notice.setMessage(this.t('incr_start', { n: done + writeFailed, total: changed.length, skip }));
+      if (this._statusEl) this._statusEl.setText('⬇ ' + (done + writeFailed) + '/' + changed.length);
     }
     await this.saveManifestSafe(mKey, manifest);
     const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
     notice.hide();
     new Notice(this.t('incr_done', { n: done, m: targets.length - changed.length, d: deleted, s: secs }), 8000);
+    if (writeFailed > 0) new Notice(this.t('incr_write_failed', { n: writeFailed }), 8000);
     if (skipped.length > 0) {
       const list = skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ' …' : '');
       new Notice(this.t('incr_skipped', { n: skipped.length, list }), 8000);
@@ -1389,7 +1556,11 @@ class GitPullSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName(p.t('set_obsidian'))
       .setDesc(p.t('set_obsidian_desc'))
-      .addToggle((tg) => tg.setValue(s.includeObsidian).onChange(async (v) => { s.includeObsidian = v; await p.saveSettings(); }));
+      .addToggle((tg) => tg.setValue(!!s.allowObsidianOverwrite).onChange(async (v) => {
+        s.allowObsidianOverwrite = v;
+        await p.saveSettings();
+        this.display(); // 重新渲染描述，明确当前风险状态
+      }));
 
     new Setting(containerEl)
       .setName(p.t('set_exclude'))
@@ -1562,5 +1733,7 @@ GitPullPlugin.SettingTab = GitPullSettingTab;
 GitPullPlugin.normalizeSettings = normalizeSettings;
 GitPullPlugin.compileGlob = compileGlob;
 GitPullPlugin.matchAny = matchAny;
+GitPullPlugin.sanitizeRelPath = sanitizeRelPath;
+GitPullPlugin.isProtectedPath = isProtectedPath;
 GitPullPlugin.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
 module.exports = GitPullPlugin;

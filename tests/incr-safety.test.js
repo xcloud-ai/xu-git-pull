@@ -317,6 +317,121 @@ async function main() {
     eq('底账条目保留待重试', Object.keys(rec.manifest.files).sort(), ['a.md', 'c.md']);
   }
 
+  console.log('\n[T14] sanitizeRelPath：反斜杠/.. /绝对路径/盘符/编码/控制字符');
+  {
+    const S = GitPullPlugin.sanitizeRelPath;
+    eq('反斜杠归一为 /', S('notes\\sub\\a.md'), 'notes/sub/a.md');
+    eq('多余 ./ 折叠', S('./a/./b.md'), 'a/b.md');
+    eq('拒绝 .. 片段', S('a/../b.md'), null);
+    eq('拒绝纯 ..', S('..'), null);
+    eq('拒绝绝对路径', S('/etc/passwd'), null);
+    eq('拒绝盘符', S('C:/Windows/x'), null);
+    eq('拒绝百分号编码', S('a/%2e%2e/b.md'), null);
+    eq('拒绝控制字符', S('a/\u0000b.md'), null);
+    eq('拒绝双斜杠', S('a//b.md'), null);
+    eq('空串默认非法', S(''), null);
+    eq('allowEmpty 空串合法', S('', { allowEmpty: true }), '');
+  }
+
+  console.log('\n[T15] .obsidian 保护：默认全保护，显式允许后仍保护两个设备文件（大小写不敏感）');
+  {
+    const P = GitPullPlugin.isProtectedPath;
+    ok('默认保护插件 main.js', P('.obsidian/plugins/x/main.js', false));
+    ok('默认保护 app.json', P('.obsidian/app.json', false));
+    ok('大小写绕过失败', P('.OBSIDIAN/App.JSON', false));
+    ok('显式允许后普通配置放行', !P('.obsidian/app.json', true));
+    ok('显式允许后 community-plugins 仍保护', P('.obsidian/community-plugins.json', true));
+    ok('显式允许后 workspace 仍保护（大小写）', P('.obsidian/Workspace.json', true));
+    ok('任意层级 community-plugins 恒保护', P('notes/community-plugins.json', true));
+  }
+
+  console.log('\n[T16] 增量路径过滤：反斜杠/.. /编码/绝对路径全部出局');
+  {
+    const { plugin, adapter } = newCase();
+    const matchers = ['.git/**', '.trash/**', 'community-plugins.json', 'workspace.json', '.obsidian/**']
+      .map(GitPullPlugin.compileGlob).filter(Boolean);
+    const c = cfg(plugin, { matchers, includeObsidian: false });
+    plugin.settings.ratePerMin.gitcode = 0;
+    plugin.verifyRemote = async () => ({ refs: { heads: { main: 'x' } } });
+    plugin.fetchTreeAll = async () => ({
+      truncated: false,
+      tree: [
+        { type: 'blob', path: 'a.md', sha: 's1', size: 1 },
+        { type: 'blob', path: '.obsidian\\app.json', sha: 's2', size: 1 },
+        { type: 'blob', path: '.obsidian/plugins/xu-git-pull/main.js', sha: 's3', size: 1 },
+        { type: 'blob', path: 'notes\\bs.md', sha: 's4', size: 1 },
+        { type: 'blob', path: '%2e%2e/evil.md', sha: 's5', size: 1 },
+        { type: 'blob', path: 'dir/../x.md', sha: 's6', size: 1 },
+        { type: 'blob', path: 'C:/evil.md', sha: 's7', size: 1 },
+        { type: 'blob', path: '/abs.md', sha: 's8', size: 1 },
+      ],
+    });
+    plugin.apiGetJson = async () => ({ encoding: 'base64', content: Buffer.from('X').toString('base64') });
+    await plugin.pullIncremental(c, { setMessage() {}, hide() {} });
+    ok('安全文件已写入', await adapter.exists('notes/remote/a.md'));
+    ok('反斜杠路径被归一后写入', await adapter.exists('notes/remote/notes/bs.md'));
+    ok('.obsidian/app.json 未被写', !(await adapter.exists('notes/remote/.obsidian/app.json')));
+    ok('插件 main.js 未被写', !(await adapter.exists('notes/remote/.obsidian/plugins/xu-git-pull/main.js')));
+    ok('编码路径未落盘', !(await adapter.exists('notes/remote/evil.md')));
+    ok('库外绝对路径未落盘', !(await adapter.exists('notes/remote/abs.md')));
+    const mf = JSON.parse(await adapter.read(plugin.manifestKey(c)));
+    eq('底账只记录安全路径', Object.keys(mf.files).sort(), ['a.md', 'notes/bs.md']);
+  }
+
+  console.log('\n[T17] 单文件写失败：记录后继续，下一轮只重试失败项');
+  {
+    const { plugin, adapter } = newCase();
+    const c = cfg(plugin);
+    const origWriteBinary = adapter.writeBinary.bind(adapter);
+    let failBad = true;
+    adapter.writeBinary = async (p, b) => {
+      if (failBad && p.endsWith('bad.md')) throw new Error('disk full');
+      return origWriteBinary(p, b);
+    };
+    plugin.verifyRemote = async () => ({ refs: { heads: { main: 'x' } } });
+    plugin.fetchTreeAll = async () => ({
+      truncated: false,
+      tree: [
+        { type: 'blob', path: 'good.md', sha: 'g1', size: 1 },
+        { type: 'blob', path: 'bad.md', sha: 'b1', size: 1 },
+      ],
+    });
+    plugin.apiGetJson = async () => ({ encoding: 'base64', content: Buffer.from('X').toString('base64') });
+    await plugin.pullIncremental(c, { setMessage() {}, hide() {} });
+    ok('成功文件已写入', await adapter.exists(localOf(c, 'good.md')));
+    ok('失败文件未写入', !(await adapter.exists(localOf(c, 'bad.md'))));
+    let mf = JSON.parse(await adapter.read(plugin.manifestKey(c)));
+    eq('底账只登记成功文件', Object.keys(mf.files), ['good.md']);
+    eq('失败项记为 write-failed', mf.ignored['bad.md'].reason, 'write-failed');
+    failBad = false;
+    await plugin.pullIncremental(c, { setMessage() {}, hide() {} });
+    ok('下一轮补写失败文件', await adapter.exists(localOf(c, 'bad.md')));
+    mf = JSON.parse(await adapter.read(plugin.manifestKey(c)));
+    eq('补写成功后登记进底账', Object.keys(mf.files).sort(), ['bad.md', 'good.md']);
+  }
+
+  console.log('\n[T18] deleted.md 表格行是合法 Markdown');
+  {
+    const { plugin, adapter } = newCase();
+    const c = cfg(plugin);
+    await seed(plugin, adapter, c, { 'a.md': { content: 'A' }, 'c.md': { content: 'C' } });
+    const rec = await plugin.reconcileRemote(c, c.ref, ['a.md']);
+    const text = await adapter.read(rec.listKey);
+    ok('每行是 | 分隔的表格行', text.split('\n').filter((l) => l.includes('c.md')).every((l) => /^\|.*\|.*\|.*\|$/.test(l)));
+    ok('不再出现逗号拼接的退化行', !/`c\.md`,/.test(text));
+  }
+
+  console.log('\n[T19] ratePerMin=0 真正全速（不被 || 40 吞掉）');
+  {
+    const { plugin } = newCase();
+    plugin.settings.ratePerMin.gitcode = 0;
+    eq('0 → 全速', plugin.effectiveRpm(), 0);
+    plugin.settings.ratePerMin.gitcode = 25;
+    eq('显式 25 生效', plugin.effectiveRpm(), 25);
+    delete plugin.settings.ratePerMin.gitcode;
+    eq('未配置回退平台默认', plugin.effectiveRpm(), 40);
+  }
+
   console.log('\n==== 结果：' + pass + ' passed, ' + fail + ' failed ====');
   if (fail > 0) {
     console.log('失败项：');
